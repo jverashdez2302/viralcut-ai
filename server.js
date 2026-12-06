@@ -14,7 +14,7 @@ import { randomUUID, createHash, timingSafeEqual } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import {
   normalizeScoreBreakdown, dedupeClips, filterByDuration, snapToWords,
-  sortClips, normalizeClipDuration, targetDurationSeconds, isShoutOnlyClip,
+  sortClips, normalizeClipDuration, normalizeJobMode, targetDurationSeconds, isShoutOnlyClip,
 } from "./lib/viral-score.js";
 import { analyzeTranscriptLocal, adjustForLoudness } from "./lib/local-analysis.js";
 
@@ -64,8 +64,46 @@ function secureEquals(a, b) {
   const y = createHash("sha256").update(b).digest();
   return timingSafeEqual(x, y);
 }
+// Detrás de Render (proxy) la IP real del cliente llega en X-Forwarded-For;
+// sin "trust proxy" req.ip sería siempre la del balanceador y el límite de
+// intentos fallidos bloquearía a todos los usuarios a la vez.
+app.set("trust proxy", 1);
+// Límite de intentos fallidos de Basic auth (fuerza bruta): 10 fallos por IP
+// en 15 minutos bloquean esa IP 15 minutos. Solo activo cuando hay
+// credenciales configuradas; sin auth (tests/desarrollo local) no hace nada.
+// En memoria y por proceso: suficiente para una app de un solo usuario;
+// si se escala a varias instancias, mover a un almacén compartido.
+const AUTH_FAIL_WINDOW_MS = 15 * 60_000;
+const AUTH_FAIL_MAX = 10;
+const authFailures = new Map(); // ip -> { count, firstAt, blockedUntil }
+function authRateLimited(ip) {
+  const entry = authFailures.get(ip);
+  if (!entry) return false;
+  const now = Date.now();
+  if (entry.blockedUntil > now) return true;
+  if (now - entry.firstAt > AUTH_FAIL_WINDOW_MS) authFailures.delete(ip);
+  return false;
+}
+function recordAuthFailure(ip) {
+  const now = Date.now();
+  const entry = authFailures.get(ip) || { count: 0, firstAt: now, blockedUntil: 0 };
+  if (now - entry.firstAt > AUTH_FAIL_WINDOW_MS) { entry.count = 0; entry.firstAt = now; }
+  entry.count += 1;
+  if (entry.count >= AUTH_FAIL_MAX) entry.blockedUntil = now + AUTH_FAIL_WINDOW_MS;
+  authFailures.set(ip, entry);
+  // Evitar crecimiento ilimitado del mapa con IPs distintas.
+  if (authFailures.size > 1000) {
+    for (const [key, value] of authFailures) {
+      if (value.blockedUntil <= now && now - value.firstAt > AUTH_FAIL_WINDOW_MS) authFailures.delete(key);
+    }
+  }
+}
 function authRequired(req, res, next) {
   if (!APP_USERNAME) return next(); // Solo desarrollo local; producción exige credenciales.
+  const ip = req.ip || "unknown";
+  if (authRateLimited(ip)) {
+    return res.status(429).send("Demasiados intentos fallidos. Inténtalo de nuevo en unos minutos.");
+  }
   const authorization = req.get("authorization") || "";
   let user = "", password = "";
   if (authorization.startsWith("Basic ")) {
@@ -73,7 +111,11 @@ function authRequired(req, res, next) {
     const separator = raw.indexOf(":");
     if (separator !== -1) { user = raw.slice(0, separator); password = raw.slice(separator + 1); }
   }
-  if (secureEquals(user, APP_USERNAME) && secureEquals(password, APP_PASSWORD)) return next();
+  if (secureEquals(user, APP_USERNAME) && secureEquals(password, APP_PASSWORD)) {
+    authFailures.delete(ip);
+    return next();
+  }
+  recordAuthFailure(ip);
   res.set("WWW-Authenticate", 'Basic realm="ViralCut AI", charset="UTF-8"');
   res.status(401).send("Acceso restringido a ViralCut AI.");
 }
@@ -91,7 +133,29 @@ await fsp.mkdir(UPLOAD_DIR, { recursive: true });
 await fsp.mkdir(OUTPUT_DIR, { recursive: true });
 
 app.disable("x-powered-by");
-app.use(helmet({ crossOriginResourcePolicy: { policy: "same-origin" }, contentSecurityPolicy: false }));
+// CSP explícita (antes desactivada): la app solo carga recursos propios +
+// Google Fonts, y los vídeos usan blob: para la vista previa local.
+// Sin 'unsafe-inline': no hay scripts ni estilos en línea en public/.
+// Verificar en navegador tras el cambio (ver SECURITY_AUDIT.md).
+app.use(helmet({
+  crossOriginResourcePolicy: { policy: "same-origin" },
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'"],
+      scriptSrcAttr: ["'none'"],
+      styleSrc: ["'self'", "https://fonts.googleapis.com"],
+      fontSrc: ["'self'", "https://fonts.gstatic.com"],
+      imgSrc: ["'self'", "data:", "blob:"],
+      mediaSrc: ["'self'", "blob:"],
+      connectSrc: ["'self'", "https://fonts.googleapis.com", "https://fonts.gstatic.com"],
+      objectSrc: ["'none'"],
+      baseUri: ["'self'"],
+      formAction: ["'self'"],
+      frameAncestors: ["'none'"],
+    },
+  },
+}));
 app.use(authRequired);
 app.use((req, res, next) => {
   if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
@@ -115,7 +179,16 @@ const storage = multer.diskStorage({
 });
 const upload = multer({
   storage,
-  limits: { fileSize: MAX_UPLOAD_GB * 1024 * 1024 * 1024 },
+  limits: {
+    fileSize: MAX_UPLOAD_GB * 1024 * 1024 * 1024,
+    files: 1, // un solo video por trabajo
+    fields: 10,
+    parts: 12, // files + fields; acota el parseo multipart
+    // Límite de índices de array en nombres de campo (CVE-2026-82333 /
+    // GHSA-535w-7cp7-47q4, DoS por sparse array en multer < 2.3.0):
+    // activo con multer >= 2.3.0; multer 1.x lo ignora sin error.
+    fieldArrayIndexLimit: 100,
+  },
   fileFilter: (_req, file, cb) => {
     const allowed = /\.(mp4|mov|m4v|avi|mkv|webm|mpeg|mpg|3gp)$/i.test(file.originalname || "");
     cb(allowed ? null : new Error("Formato no admitido. Usa MP4, MOV, AVI, MKV o WebM."), allowed);
@@ -448,8 +521,10 @@ async function analyzeTranscript(transcript, duration, visualSamples = [], clipD
 // Análisis LOCAL: reglas sobre la transcripción real + volumen medido.
 // No llama a ninguna API. El ajuste por volumen solo se aplica a los
 // mejores candidatos (máximo 6 mediciones ffmpeg) para no alargar el trabajo.
-async function analyzeTranscriptLocalJob(job, transcript, duration, clipDuration, audioPath) {
-  const clips = analyzeTranscriptLocal(transcript, duration, clipDuration);
+// `mode` ("standard" o "reality") se pasa al análisis local, que aplica el
+// ajuste Reality acotado cuando es "reality".
+async function analyzeTranscriptLocalJob(job, transcript, duration, clipDuration, audioPath, mode = "standard") {
+  const clips = analyzeTranscriptLocal(transcript, duration, clipDuration, null, mode);
   for (const clip of clips.slice(0, 6)) {
     const db = await getMeanVolume(audioPath, clip.start, clip.end);
     if (db === null) continue;
@@ -604,8 +679,13 @@ async function processJob(job) {
     updateJob(job, "analyzing", 45, localMode ? "Analizando momentos por reglas + audio (modo local)..." : "Analizando escenas y contexto visual...");
     if (localMode) {
       job.visualSamples = [];
-      job.clips = await analyzeTranscriptLocalJob(job, job.transcript, job.metadata.duration, job.clipDuration || "auto", audioPath);
+      job.clips = await analyzeTranscriptLocalJob(job, job.transcript, job.metadata.duration, job.clipDuration || "auto", audioPath, job.mode || "standard");
     } else {
+      // PENDIENTE (modo reality en la ruta OpenAI): el trabajo guarda y
+      // devuelve `mode`, pero el prompt de GPT no se adapta aún a reality.
+      // El ajuste Reality documentado solo se aplica en el análisis local;
+      // adaptar el prompt exigiría verificarlo con clave OpenAI y no se
+      // simula aquí.
       try {
         job.visualSamples = await extractVisualSamples(job);
       } catch (visualError) {
@@ -642,7 +722,7 @@ function publicJob(job) {
   return {
     id: job.id, status: job.status, progress: job.progress, message: job.message,
     error: job.error || null, metadata: job.metadata || null,
-    clipDuration: job.clipDuration || "auto", aiMode: job.aiMode || resolveAiMode(),
+    clipDuration: job.clipDuration || "auto", mode: job.mode || "standard", aiMode: job.aiMode || resolveAiMode(),
     sourceName: job.sourceName, clips: job.clips || [],
     createdAt: job.createdAt, updatedAt: job.updatedAt
   };
@@ -724,12 +804,15 @@ app.post("/api/jobs/upload", limitActiveJobs, upload.single("video"), async (req
     id: randomUUID(), sourcePath: req.file.path, sourceName: req.file.originalname,
     status: "queued", progress: 1, message: "Video recibido. Preparando análisis...",
     clipDuration: normalizeClipDuration(req.body?.clipDuration),
+    // Modo reality: campo multipart "mode" ("reality" o ausente). Valores
+    // desconocidos se normalizan a "standard" (ver normalizeJobMode).
+    mode: normalizeJobMode(req.body?.mode),
     aiMode: resolveAiMode(),
     clips: [], createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), cancelled: false
   };
   jobs.set(job.id, job);
   processJob(job);
-  res.status(202).json({ jobId: job.id, clipDuration: job.clipDuration });
+  res.status(202).json({ jobId: job.id, clipDuration: job.clipDuration, mode: job.mode });
 });
 
 app.post("/api/jobs/youtube", limitActiveJobs, async (req, res) => {
@@ -746,12 +829,15 @@ app.post("/api/jobs/youtube", limitActiveJobs, async (req, res) => {
     sourceName: "Video de YouTube", status: "downloading", progress: 3,
     message: "Importando video autorizado desde YouTube...",
     clipDuration: normalizeClipDuration(req.body?.clipDuration),
+    // Modo reality: campo JSON "mode" ("reality" o ausente). Valores
+    // desconocidos se normalizan a "standard" (ver normalizeJobMode).
+    mode: normalizeJobMode(req.body?.mode),
     aiMode: resolveAiMode(),
     clips: [],
     createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), cancelled: false
   };
   jobs.set(job.id, job);
-  res.status(202).json({ jobId: job.id, clipDuration: job.clipDuration });
+  res.status(202).json({ jobId: job.id, clipDuration: job.clipDuration, mode: job.mode });
   (async () => {
     try {
       // --match-filter rechaza ANTES de descargar si el video supera la

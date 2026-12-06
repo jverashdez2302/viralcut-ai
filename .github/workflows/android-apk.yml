@@ -1,0 +1,63 @@
+# ViralCut AI — APK Android por GitHub Actions
+#
+# Compila el proyecto Android (android/) y publica el APK debug como artifact.
+# No hay claves de firma en el repo: el APK es debug (para pruebas). El APK
+# release firmado queda como paso manual documentado en android/README_ANDROID.md.
+name: Android APK
+
+on:
+  push:
+    branches: [main, dev/viralcut-ai-fixes]
+    paths:
+      - "android/**"
+      - ".github/workflows/android-apk.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "android/**"
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Instalar Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: "8.7"
+
+      # El runner ubuntu-latest trae un SDK preinstalado, pero sin garantía
+      # de que incluya exactamente android-34 + build-tools 34.0.0 (lo que
+      # exige AGP 8.5.2 / compileSdk 34). Instalarlos explícitamente hace el
+      # build hermético frente a cambios de la imagen del runner.
+      - name: Instalar SDK Android 34
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses
+          "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+          "$SDKMANAGER" --list_installed | grep -E "platforms;android-34|build-tools;34.0.0|platform-tools"
+
+      - name: Pruebas unitarias
+        run: gradle testDebugUnitTest --stacktrace
+
+      - name: Compilar APK debug
+        run: gradle assembleDebug --stacktrace
+
+      - name: Publicar APK como artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: viralcut-ai-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30

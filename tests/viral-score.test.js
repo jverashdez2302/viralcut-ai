@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   SCORE_WEIGHTS, normalizeScoreBreakdown, computeScore, dedupeClips,
   filterByDuration, snapToWords, sortClips, normalizeClipDuration,
-  targetDurationSeconds, isShoutOnlyClip,
+  normalizeJobMode, targetDurationSeconds, isShoutOnlyClip,
 } from "../lib/viral-score.js";
 
 test("los pesos de la fórmula suman 100", () => {
@@ -47,6 +47,20 @@ test("filterByDuration respeta 30/60/90 con tolerancia y auto 18-60", () => {
   assert.equal(normalizeClipDuration("45"), "auto");
   assert.equal(targetDurationSeconds("60"), 60);
   assert.equal(targetDurationSeconds("auto"), null);
+});
+
+test("normalizeJobMode acepta reality/standard y normaliza lo demás a standard (no 400)", () => {
+  assert.equal(normalizeJobMode("reality"), "reality");
+  assert.equal(normalizeJobMode("Reality"), "reality");
+  assert.equal(normalizeJobMode("  reality  "), "reality");
+  assert.equal(normalizeJobMode("standard"), "standard");
+  assert.equal(normalizeJobMode(undefined), "standard");
+  assert.equal(normalizeJobMode(null), "standard");
+  assert.equal(normalizeJobMode(""), "standard");
+  // Valor desconocido: se normaliza, no se rechaza (convención igual que
+  // normalizeClipDuration → "auto").
+  assert.equal(normalizeJobMode("turbo"), "standard");
+  assert.equal(normalizeJobMode("reality-show"), "standard");
 });
 
 test("snapToWords no corta frases por la mitad", () => {

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   analyzeTranscriptLocal, scoreWindowText, adjustForLoudness,
+  applyRealityAdjustment, REALITY_MARKERS,
 } from "../lib/local-analysis.js";
 
 const TRANSCRIPT = {
@@ -73,4 +74,98 @@ test("adjustForLoudness no premia un grito sin contenido", () => {
   assert.ok(out.emotion <= 5 && out.surprise <= 5);
   const withContent = adjustForLoudness(base, -10, true);
   assert.equal(withContent.emotion, 20); // refuerzo con tope
+});
+
+// --- Modo reality ---------------------------------------------------------
+
+// Construye una transcripción sintética: cada frase es un segmento (turno
+// de palabra) con palabras de 0,3 s y pausas de 0,8 s entre segmentos.
+function buildTranscript(sentences) {
+  const words = [];
+  const segments = [];
+  let t = 0;
+  for (const s of sentences) {
+    const start = +t.toFixed(2);
+    for (const w of s.split(/\s+/)) {
+      words.push({ word: w, start: +t.toFixed(2), end: +(t + 0.3).toFixed(2) });
+      t += 0.35;
+    }
+    segments.push({ text: s, start, end: +t.toFixed(2) });
+    t += 0.8;
+  }
+  return { text: sentences.join(" "), words, segments };
+}
+
+// Misma estructura (5 turnos, misma duración aproximada): una con
+// marcadores dominicanos y de reality, otra neutra sin ellos.
+const REALITY_SENTENCES = [
+  "No me digas, qué lo que, tiguere, dime a ver qué fue lo que pasó anoche en la casa.",
+  "Te lo dije, eso no es así, tú no sabes lo que estás diciendo.",
+  "¿Tú crees que yo me voy a quedar callado con esa vaina?",
+  "Te reto a que lo digas otra vez delante de todo el mundo, jajaja, qué risa.",
+  "No me jodas, eso es mentira, todo el mundo lo vio.",
+];
+const NEUTRAL_SENTENCES = [
+  "Dime qué ocurrió anoche en la casa con todos.",
+  "Eso no es correcto, no tienes la información completa.",
+  "¿Crees que yo me voy a quedar en silencio con esa situación?",
+  "Te pido que lo repitas otra vez delante de todo el mundo, por favor.",
+  "No es verdad, eso es mentira, todo el mundo lo vio.",
+];
+
+test("applyRealityAdjustment premia marcadores reales y no cambia texto sin ellos", () => {
+  const base = { hook: 10, retention: 10, emotion: 10, surprise: 5, interaction: 5, clarity: 3 };
+  const text = "Qué lo que, tiguere. Dime a ver, ¿tú crees que eso pasó? Te reto a que lo digas otra vez. Jajaja, qué risa. No me jodas, eso no es así.";
+  const out = applyRealityAdjustment(base, text, 3);
+  assert.ok(out.hook > base.hook, "jerga en la primera frase → gancho");
+  assert.ok(out.emotion > base.emotion, "jerga + risa → emoción");
+  assert.ok(out.interaction > base.interaction, "pregunta + reto con turnos → interacción");
+  assert.ok(out.retention > base.retention, "3 turnos → retención");
+  assert.ok(out.surprise > base.surprise, "enfrentamiento → sorpresa");
+  assert.equal(out.clarity, base.clarity, "claridad no es componente reality");
+  const total = Object.values(out).reduce((a, b) => a + b, 0);
+  assert.ok(total <= 100);
+  // Texto sin marcadores: sin cambios.
+  const plain = applyRealityAdjustment(base, "El video muestra una casa grande con un jardín y una puerta de madera.", 1);
+  assert.deepEqual(plain, base);
+  // Con el desglose al máximo, los bonos no superan los pesos canónicos.
+  const maxed = { hook: 25, retention: 25, emotion: 20, surprise: 15, interaction: 10, clarity: 5 };
+  assert.deepEqual(applyRealityAdjustment(maxed, text, 5), maxed);
+  // Las listas de marcadores son explícitas y están en el código.
+  assert.ok(REALITY_MARKERS.slang.includes("que lo que"));
+  assert.ok(REALITY_MARKERS.slang.includes("tiguere"));
+  assert.ok(REALITY_MARKERS.challenge.includes("te reto"));
+  assert.ok(REALITY_MARKERS.laughter.includes("jaja"));
+});
+
+test("analyzeTranscriptLocal con mode=reality puntúa igual o mejor que standard y lo declara", () => {
+  const tx = buildTranscript(REALITY_SENTENCES);
+  const std = analyzeTranscriptLocal(tx, 60, "auto");
+  const rea = analyzeTranscriptLocal(tx, 60, "auto", null, "reality");
+  assert.ok(rea.length >= 1);
+  assert.ok(rea[0].score >= std[0].score, "reality no baja la puntuación del mismo texto");
+  assert.equal(rea[0].mode, "reality");
+  assert.equal(std[0].mode, "standard");
+  assert.match(rea[0].reason, /reality/);
+  assert.match(std[0].reason, /Modo local/);
+  for (const c of rea) {
+    assert.ok(c.score >= 0 && c.score <= 100);
+    assert.equal(c.score, Object.values(c.scoreBreakdown).reduce((a, v) => a + v, 0));
+  }
+});
+
+test("en modo reality, la transcripción con marcadores puntúa igual o mejor que la misma sin ellos", () => {
+  const withMarkers = analyzeTranscriptLocal(buildTranscript(REALITY_SENTENCES), 60, "auto", null, "reality");
+  const neutral = analyzeTranscriptLocal(buildTranscript(NEUTRAL_SENTENCES), 60, "auto", null, "reality");
+  assert.ok(withMarkers.length >= 1 && neutral.length >= 1);
+  assert.ok(withMarkers[0].score >= neutral[0].score, "con marcadores ≥ sin marcadores en total");
+  assert.ok(withMarkers[0].scoreBreakdown.hook >= neutral[0].scoreBreakdown.hook, "gancho con jerga dominicana al inicio");
+  assert.ok(withMarkers[0].scoreBreakdown.emotion >= neutral[0].scoreBreakdown.emotion, "emoción con jerga y risa");
+});
+
+test("analyzeTranscriptLocal con mode inválido se normaliza a standard", () => {
+  const tx = buildTranscript(REALITY_SENTENCES);
+  const clips = analyzeTranscriptLocal(tx, 60, "auto", null, "turbo");
+  assert.equal(clips[0].mode, "standard");
+  assert.doesNotMatch(clips[0].reason, /reality/);
 });

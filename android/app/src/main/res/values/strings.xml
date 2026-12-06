@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ViralCut AI</string>
+    <string name="app_tagline">Estudio de creación inteligente</string>
+    <string name="app_subtitle">Transforma horas de contenido en segundos de entretenimiento.</string>
+    <string name="generate_clips">GENERAR CLIPS CON IA</string>
+    <string name="nav_home">Inicio</string>
+    <string name="nav_clips">Clips</string>
+    <string name="nav_projects">Proyectos</string>
+    <string name="nav_settings">Ajustes</string>
+    <string name="server_not_configured">Servidor no configurado</string>
+    <string name="server_not_configured_detail">Configura la URL del servidor ViralCut AI en Ajustes para detectar clips con IA. Sin servidor no hay análisis: la app nunca inventa clips ni puntajes.</string>
+    <string name="server_unreachable">No se pudo conectar con el servidor</string>
+    <string name="server_ai_not_configured">El servidor responde, pero no tiene IA configurada (ni OpenAI ni Whisper local). Revisa la configuración del servidor.</string>
+    <string name="no_clips_yet">Aún no hay clips detectados</string>
+    <string name="reality_mode">Reality Viral</string>
+    <string name="reality_mode_desc">Modo especializado para realities y transmisiones como La Casa de Alofoke: español dominicano y caribeño, conversaciones simultáneas, sarcasmo y cambios de tono.</string>
+</resources>
