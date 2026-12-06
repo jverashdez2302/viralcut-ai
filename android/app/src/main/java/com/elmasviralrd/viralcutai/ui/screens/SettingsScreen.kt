@@ -18,6 +18,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
@@ -162,7 +163,7 @@ fun SettingsScreen(viewModel: AppViewModel, navController: NavController) {
                 )
                 Switch(
                     checked = settings.realityMode,
-                    onCheckedChange = { viewModel.updateSettings { it.copy(realityMode = it) } }
+                    onCheckedChange = { checked -> viewModel.updateSettings { it.copy(realityMode = checked) } }
                 )
             }
 
@@ -181,14 +182,14 @@ fun SettingsScreen(viewModel: AppViewModel, navController: NavController) {
                 Text("Velocidad 1.2x al exportar", modifier = Modifier.weight(1f))
                 Switch(
                     checked = settings.speed12,
-                    onCheckedChange = { viewModel.updateSettings { it.copy(speed12 = it) } }
+                    onCheckedChange = { checked -> viewModel.updateSettings { it.copy(speed12 = checked) } }
                 )
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Modo económico (menos datos y batería)", modifier = Modifier.weight(1f))
                 Switch(
                     checked = settings.economyMode,
-                    onCheckedChange = { viewModel.updateSettings { it.copy(economyMode = it) } }
+                    onCheckedChange = { checked -> viewModel.updateSettings { it.copy(economyMode = checked) } }
                 )
             }
 

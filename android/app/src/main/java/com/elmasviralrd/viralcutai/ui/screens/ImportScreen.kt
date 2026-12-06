@@ -199,7 +199,7 @@ fun ImportScreen(viewModel: AppViewModel, navController: NavController) {
                 Text("Reality Viral", modifier = Modifier.weight(1f), fontWeight = FontWeight.Bold)
                 Switch(
                     checked = settings.realityMode,
-                    onCheckedChange = { viewModel.updateSettings { it.copy(realityMode = it) } }
+                    onCheckedChange = { checked -> viewModel.updateSettings { it.copy(realityMode = checked) } }
                 )
             }
             Text(

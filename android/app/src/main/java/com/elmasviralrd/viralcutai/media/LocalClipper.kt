@@ -6,20 +6,23 @@ import android.net.Uri
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.BitmapOverlay
 import androidx.media3.effect.Crop
-import androidx.media3.effect.Effects
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.SpeedChangeEffect
-import androidx.media3.transformer.ClippingConfiguration
+import androidx.media3.effect.TextureOverlay
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
+import androidx.media3.transformer.Effects
 import androidx.media3.transformer.ExportException
+import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
+import com.google.common.collect.ImmutableList
 import com.elmasviralrd.viralcutai.domain.AspectRatio
 import com.elmasviralrd.viralcutai.domain.ExportResolution
 import java.io.File
@@ -46,10 +49,11 @@ import kotlinx.coroutines.suspendCancellableCoroutine
  * - Velocidad 1.2x opcional (regla de El Más Viral RD).
  * - FPS: se conserva el de la fuente (30 o 60 fps); Transformer no lo
  *   cambia. El render del servidor, en cambio, fija 30 fps.
- * - NO aumenta la resolución ni los FPS de forma artificial: exporta a
- *   720p o 1080p según la fuente y lo elegido; 2K/4K solo si el codificador
- *   del dispositivo lo declara (ExportCapabilities) y, aun así, si la
- *   fuente es menor el resultado no gana detalle real y la UI lo indica.
+ * - NO aumenta la resolución ni los FPS de forma artificial: la salida conserva
+ *   la resolución de la fuente (recortada al aspecto); la resolución elegida
+ *   solo fija el bitrate objetivo. 2K/4K solo si el codificador del
+ *   dispositivo lo declara (ExportCapabilities) y, aun así, si la fuente es
+ *   menor el resultado no gana detalle real y la UI lo indica.
  */
 @UnstableApi
 object LocalClipper {
@@ -137,7 +141,7 @@ object LocalClipper {
         if (request.watermark) {
             effects.add(
                 OverlayEffect(
-                    listOf(
+                    ImmutableList.of<TextureOverlay>(
                         BitmapOverlay.createStaticBitmapOverlay(
                             Watermark.createBitmap(outWidth, outHeight)
                         )
@@ -147,23 +151,29 @@ object LocalClipper {
         }
 
         val editedItems = segments.map { segment ->
-            EditedMediaItem.Builder(MediaItem.fromUri(request.inputUri))
+            // El recorte de tiempo vive en el MediaItem (MediaItem.ClippingConfiguration),
+            // no en EditedMediaItem (Media3 1.4).
+            val mediaItem = MediaItem.Builder()
+                .setUri(request.inputUri)
                 .setClippingConfiguration(
-                    ClippingConfiguration.Builder()
+                    MediaItem.ClippingConfiguration.Builder()
                         .setStartPositionMs(segment.startMs)
                         .setEndPositionMs(segment.endMs)
                         .build()
                 )
+                .build()
+            EditedMediaItem.Builder(mediaItem)
                 // Effects(video, audio): solo efectos de video; audio sin efectos.
-                .setEffects(Effects(effects, emptyList()))
+                .setEffects(Effects(effects, emptyList<AudioProcessor>()))
                 .build()
         }
 
+        // VideoEncoderSettings.Builder no tiene setWidth/setHeight en Media3 1.4:
+        // la salida conserva la resolución de la fuente (recortada al aspecto
+        // por el efecto Crop); aquí solo se fija el bitrate objetivo.
         val encoderFactory = DefaultEncoderFactory.Builder(context)
             .setRequestedVideoEncoderSettings(
                 VideoEncoderSettings.Builder()
-                    .setWidth(outWidth)
-                    .setHeight(outHeight)
                     .setBitrate(outWidth * outHeight * 6)
                     .build()
             )
@@ -175,11 +185,15 @@ object LocalClipper {
                 .setAudioMimeType(MimeTypes.AUDIO_AAC)
                 .setEncoderFactory(encoderFactory)
                 .addListener(object : Transformer.Listener {
-                    override fun onCompleted() {
+                    override fun onCompleted(composition: Composition, result: ExportResult) {
                         if (cont.isActive) cont.resume(request.outputFile)
                     }
 
-                    override fun onError(exception: ExportException) {
+                    override fun onError(
+                        composition: Composition,
+                        result: ExportResult,
+                        exception: ExportException
+                    ) {
                         if (cont.isActive) {
                             cont.resumeWithException(
                                 IllegalStateException("No se pudo exportar el clip: ${exception.message}", exception)
@@ -189,15 +203,11 @@ object LocalClipper {
                 })
                 .build()
             cont.invokeOnCancellation { transformer.cancel() }
-            if (editedItems.size == 1) {
-                transformer.start(editedItems.first(), request.outputFile.absolutePath)
-            } else {
-                // Unir: una secuencia con todos los tramos, en orden.
-                val composition = Composition.Builder(
-                    EditedMediaItemSequence(editedItems)
-                ).build()
-                transformer.start(composition, request.outputFile.absolutePath)
-            }
+            // Unir (o un solo tramo): siempre una Composition con la secuencia.
+            val composition = Composition.Builder(
+                EditedMediaItemSequence(editedItems)
+            ).build()
+            transformer.start(composition, request.outputFile.absolutePath)
         }
     }
 }

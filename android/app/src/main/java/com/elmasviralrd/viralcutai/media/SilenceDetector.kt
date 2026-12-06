@@ -54,7 +54,7 @@ object SilenceDetector {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         try {
-            extractor.setDataSource(context, uri)
+            extractor.setDataSource(context, uri, null)
             var audioTrack = -1
             var format: MediaFormat? = null
             for (i in 0 until extractor.trackCount) {
