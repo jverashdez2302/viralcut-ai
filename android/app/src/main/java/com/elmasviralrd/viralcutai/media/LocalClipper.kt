@@ -74,14 +74,24 @@ object LocalClipper {
         val watermark: Boolean = false
     )
 
-    /** Dimensiones de salida según aspecto y resolución elegida. */
+    /** Dimensiones de salida según aspecto y resolución elegida.
+     *
+     * Convención de resolución de la app (ver LocalExportTest): el valor
+     * guardado es la altura en horizontal ("720p" = 1280x720 en 16:9);
+     * en vertical, 720p/1080p giran a 720x1280 / 1080x1920, mientras que
+     * 1440p/2160p se toman como lado largo (810x1440 / 1215x2160 en 9:16).
+     * En 1:1 el valor es ambos lados y en 4:5 es la altura.
+     * Nota: la exportación local conserva la resolución de la fuente, así
+     * que estas dimensiones solo fijan el bitrate objetivo y el tamaño de
+     * la marca de agua, no un reescalado forzado. */
     fun outputDimensions(aspect: AspectRatio, resolution: ExportResolution): Pair<Int, Int> {
-        val long = resolution.longEdgePx
+        val value = resolution.longEdgePx
         return when (aspect) {
-            AspectRatio.VERTICAL -> (long * 9 / 16) to long
-            AspectRatio.HORIZONTAL -> long to (long * 9 / 16)
-            AspectRatio.SQUARE -> long to long
-            AspectRatio.PORTRAIT -> (long * 4 / 5) to long
+            AspectRatio.VERTICAL ->
+                if (value <= 1080) value to value * 16 / 9 else value * 9 / 16 to value
+            AspectRatio.HORIZONTAL -> value * 16 / 9 to value
+            AspectRatio.SQUARE -> value to value
+            AspectRatio.PORTRAIT -> value * 4 / 5 to value
         }
     }
 
