@@ -163,8 +163,8 @@ object LocalClipper {
                 )
                 .build()
             EditedMediaItem.Builder(mediaItem)
-                // Effects(video, audio): solo efectos de video; audio sin efectos.
-                .setEffects(Effects(effects, emptyList<AudioProcessor>()))
+                // Effects(audio, video): solo efectos de video; audio sin efectos.
+                .setEffects(Effects(emptyList<AudioProcessor>(), effects))
                 .build()
         }
 
