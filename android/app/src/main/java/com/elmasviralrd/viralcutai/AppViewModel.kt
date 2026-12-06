@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.elmasviralrd.viralcutai.data.ApiClient
 import com.elmasviralrd.viralcutai.data.AppSettings
 import com.elmasviralrd.viralcutai.data.JobResponse
 import com.elmasviralrd.viralcutai.data.ServerState
@@ -132,7 +133,9 @@ class AppViewModel(
                 val jobId = repository.uploadVideo(s, videoUri, fileName, s.clipDuration, s.realityMode)
                 poll(jobId)
             } catch (e: Exception) {
-                _jobError.value = e.message ?: "No se pudo subir el video."
+                // v1.0.1: traducir el error técnico de Retrofit ("baseUrl must
+                // end in /") al mensaje claro de URL de video vs. servidor.
+                _jobError.value = ApiClient.userFriendlyMessage(e)
                 _isWorking.value = false
             }
         }
@@ -149,7 +152,7 @@ class AppViewModel(
                 val jobId = repository.importYoutube(s, url, authorized, s.clipDuration, s.realityMode)
                 poll(jobId)
             } catch (e: Exception) {
-                _jobError.value = e.message ?: "No se pudo importar el video."
+                _jobError.value = ApiClient.userFriendlyMessage(e)
                 _isWorking.value = false
             }
         }
@@ -177,7 +180,7 @@ class AppViewModel(
             } catch (e: CancellationException) {
                 throw e // cancelar no es un error: no mostrar "se perdió la conexión"
             } catch (e: Exception) {
-                _jobError.value = e.message ?: "Se perdió la conexión con el servidor."
+                _jobError.value = ApiClient.userFriendlyMessage(e)
                 _isWorking.value = false
             }
         }
@@ -253,8 +256,10 @@ class AppViewModel(
             } catch (e: CancellationException) {
                 throw e // cancelar el modo automático no es un fallo
             } catch (e: Exception) {
+                // v1.0.1: nunca mostrar el error técnico de Retrofit; si la
+                // URL guardada era un enlace de YouTube, explicar qué pasó.
                 _autoModeState.value = AutoModeState.Failed(
-                    e.message ?: "No se pudo completar el modo automático."
+                    ApiClient.userFriendlyMessage(e)
                 )
                 _isWorking.value = false
             }
@@ -283,7 +288,7 @@ class AppViewModel(
                 )
                 _selectedClip.value = updated
             } catch (e: Exception) {
-                _jobError.value = e.message ?: "No se pudo renderizar el clip."
+                _jobError.value = ApiClient.userFriendlyMessage(e)
             } finally {
                 _isWorking.value = false
             }

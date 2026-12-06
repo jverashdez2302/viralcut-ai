@@ -38,6 +38,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import com.elmasviralrd.viralcutai.AppViewModel
+import com.elmasviralrd.viralcutai.data.ApiClient
 import com.elmasviralrd.viralcutai.domain.AspectRatio
 import com.elmasviralrd.viralcutai.domain.ClipDurationOption
 import com.elmasviralrd.viralcutai.ui.components.DurationPicker
@@ -59,6 +60,7 @@ fun SettingsScreen(viewModel: AppViewModel, navController: NavController) {
     var basicUser by remember(settings.basicAuthUser) { mutableStateOf(settings.basicAuthUser) }
     var basicPass by remember(settings.basicAuthPass) { mutableStateOf(settings.basicAuthPass) }
     var savedMessage by remember { mutableStateOf<String?>(null) }
+    var serverUrlError by remember { mutableStateOf<String?>(null) }
 
     Scaffold(
         topBar = {
@@ -98,6 +100,20 @@ fun SettingsScreen(viewModel: AppViewModel, navController: NavController) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            Text(
+                "⚠️ Aquí NO va el enlace del video de YouTube: ese enlace va en Importar. " +
+                    "Aquí va solo la dirección del servidor, por ejemplo https://viralcut-ai.onrender.com",
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.Bold
+            )
+            if (serverUrlError != null) {
+                Text(
+                    serverUrlError!!,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                    fontWeight = FontWeight.Bold
+                )
+            }
             OutlinedTextField(
                 value = basicUser,
                 onValueChange = { basicUser = it },
@@ -115,6 +131,15 @@ fun SettingsScreen(viewModel: AppViewModel, navController: NavController) {
             )
             Button(
                 onClick = {
+                    // v1.0.1: validar ANTES de guardar. Si el usuario pegó el
+                    // enlace de YouTube, no se guarda y se explica el error.
+                    val error = ApiClient.validateServerUrl(serverUrl.trim())
+                    if (error != null) {
+                        serverUrlError = error
+                        savedMessage = null
+                        return@Button
+                    }
+                    serverUrlError = null
                     viewModel.updateSettings {
                         it.copy(
                             serverUrl = serverUrl.trim().trimEnd('/'),
