@@ -1,0 +1,62 @@
+# ViralCut AI — despliegue en Render (Docker).
+# Conecta este repo en Render > New > Blueprint y usa este archivo.
+# El plan gratuito NO es suficiente para videos largos: ffmpeg + Whisper
+# necesitan CPU/RAM y disco. Empieza con Standard o superior y sube si hace falta.
+# IMPORTANTE: el disco persistente se monta en /app/data y el servidor escribe
+# en /app/data/uploads y /app/data/outputs (variables UPLOADS_DIR/OUTPUTS_DIR).
+# Antes el disco apuntaba a /app/data pero el servidor escribía en /app/uploads
+# y /app/outputs, así que nada persistía. Eso ya está corregido.
+# PORT no se fija aquí: Render lo inyecta automáticamente en cada despliegue.
+services:
+  - type: web
+    name: viralcut-ai
+    runtime: docker
+    plan: standard
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeploy: true
+    disk:
+      name: viralcut-data
+      mountPath: /app/data
+      sizeGB: 10
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: AI_MODE
+        value: auto
+      - key: LOCAL_WHISPER_MODEL
+        value: tiny
+      - key: LOCAL_WHISPER_PYTHON
+        value: python3
+      - key: LOCAL_TTS_MODEL
+        value: /app/models/piper/es_ES-davefx-medium.onnx
+      - key: UPLOADS_DIR
+        value: /app/data/uploads
+      - key: OUTPUTS_DIR
+        value: /app/data/outputs
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_BASE_URL
+        value: https://api.openai.com/v1
+      - key: OPENAI_TRANSCRIPTION_MODEL
+        value: whisper-1
+      - key: OPENAI_CHAT_MODEL
+        value: gpt-4o-mini
+      - key: OPENAI_VISION_MODEL
+        value: gpt-4o-mini
+      - key: OPENAI_TTS_MODEL
+        value: tts-1
+      - key: OPENAI_TTS_VOICE
+        value: alloy
+      - key: MAX_UPLOAD_GB
+        value: 2
+      - key: MAX_CONCURRENT_JOBS
+        value: 1
+      - key: JOB_TTL_HOURS
+        value: 24
+      - key: YT_MAX_DURATION_MINUTES
+        value: 120
+      - key: APP_USERNAME
+        sync: false
+      - key: APP_PASSWORD
+        sync: false

@@ -78,8 +78,17 @@
           </div>
           <div class="source-footer">
             <div class="privacy-note"><span>♢</span> Tus archivos se procesan en tu servidor.</div>
+            <label class="field-label" for="clipDuration" style="margin:0">Duración del clip
+              <select id="clipDuration" class="text-input">
+                <option value="auto" selected>Automática (según contexto)</option>
+                <option value="30">30 segundos</option>
+                <option value="60">60 segundos</option>
+                <option value="90">90 segundos</option>
+              </select>
+            </label>
             <button id="startBtn" class="primary-button" disabled>Analizar video <span>→</span></button>
           </div>
+          <p class="field-note">La puntuación viral es una estimación editorial (gancho 25 · retención 25 · emocional 20 · sorpresa 15 · interacción 10 · claridad 5), nunca una garantía de viralidad.</p>
           <div id="uploadError" class="error-box hidden"></div>
         </section>
 

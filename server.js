@@ -12,20 +12,47 @@ import { promisify } from "node:util";
 import { pipeline } from "node:stream/promises";
 import { randomUUID, createHash, timingSafeEqual } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import {
+  normalizeScoreBreakdown, dedupeClips, filterByDuration, snapToWords,
+  sortClips, normalizeClipDuration, targetDurationSeconds, isShoutOnlyClip,
+} from "./lib/viral-score.js";
+import { analyzeTranscriptLocal, adjustForLoudness } from "./lib/local-analysis.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
-const UPLOAD_DIR = path.join(__dirname, "uploads");
-const OUTPUT_DIR = path.join(__dirname, "outputs");
+const UPLOAD_DIR = process.env.UPLOADS_DIR
+  ? path.resolve(process.env.UPLOADS_DIR)
+  : path.join(__dirname, "uploads");
+const OUTPUT_DIR = process.env.OUTPUTS_DIR
+  ? path.resolve(process.env.OUTPUTS_DIR)
+  : path.join(__dirname, "outputs");
 const FFMPEG = process.env.FFMPEG_PATH || "ffmpeg";
 const FFPROBE = process.env.FFPROBE_PATH || "ffprobe";
 const YTDLP = process.env.YT_DLP_PATH || "yt-dlp";
 const MAX_UPLOAD_GB = Number(process.env.MAX_UPLOAD_GB || 2);
+const YT_MAX_DURATION_MINUTES = Math.max(1, Number(process.env.YT_MAX_DURATION_MINUTES || 120));
 const MAX_CONCURRENT_JOBS = Math.max(1, Number(process.env.MAX_CONCURRENT_JOBS || 1));
 const JOB_TTL_HOURS = Math.max(1, Number(process.env.JOB_TTL_HOURS || 24));
 const APP_USERNAME = process.env.APP_USERNAME || "";
 const APP_PASSWORD = process.env.APP_PASSWORD || "";
+// Modo de IA: "auto" (OpenAI si hay clave, si no local gratuito),
+// "openai" (exige clave) o "local" (siempre local, sin coste).
+// El modo local transcribe con faster-whisper en este servidor y detecta
+// momentos por reglas sobre la transcripción real + volumen de audio.
+// NUNCA se presenta el resultado local como si fuera de GPT/OpenAI.
+const AI_MODE_SETTING = ["auto", "openai", "local"].includes(String(process.env.AI_MODE || "auto"))
+  ? String(process.env.AI_MODE || "auto") : "auto";
+const LOCAL_WHISPER_MODEL = process.env.LOCAL_WHISPER_MODEL || "tiny";
+const LOCAL_WHISPER_PYTHON = process.env.LOCAL_WHISPER_PYTHON
+  || (fs.existsSync(path.join(__dirname, ".venv", "bin", "python")) ? path.join(__dirname, ".venv", "bin", "python") : "python3");
+const LOCAL_TTS_MODEL = process.env.LOCAL_TTS_MODEL
+  || path.join(__dirname, "models", "piper", "es_ES-davefx-medium.onnx");
+function resolveAiMode() {
+  if (AI_MODE_SETTING === "local") return "local";
+  if (AI_MODE_SETTING === "openai") return "openai";
+  return process.env.OPENAI_API_KEY ? "openai" : "local";
+}
 if (process.env.NODE_ENV === "production" && (!APP_USERNAME || !APP_PASSWORD)) {
   throw new Error("Por seguridad, configura APP_USERNAME y APP_PASSWORD antes de publicar.");
 }
@@ -104,7 +131,15 @@ function updateJob(job, status, progress, message) {
 
 function run(command, args, { onStdout, onStderr, signal, jobId } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], signal });
+    // yt-dlp suele vivir en el user-site de Python (~/.local/bin). Si el
+    // entorno trae PYTHONNOUSERSITE=1, Python no ve ese paquete y yt-dlp
+    // muere con "No module named 'yt_dlp'". El .env no puede corregirlo
+    // porque dotenv no sobreescribe variables que ya existen, así que se
+    // fuerza PYTHONNOUSERSITE=0 solo en los procesos hijos de yt-dlp.
+    const env = path.basename(command) === "yt-dlp"
+      ? { ...process.env, PYTHONNOUSERSITE: "0" }
+      : process.env;
+    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], signal, env });
     if (jobId) activeProcesses.set(jobId, child);
     let stdout = "";
     let stderr = "";
@@ -117,6 +152,36 @@ function run(command, args, { onStdout, onStderr, signal, jobId } = {}) {
       else reject(new Error(`${path.basename(command)} terminó con código ${code}: ${stderr.slice(-1600)}`));
     });
   });
+}
+
+// Reintentos controlados con backoff para llamadas a la API de IA / yt-dlp.
+// Un fallo transitorio (429/5xx/red) no debe tumbar el trabajo entero.
+async function fetchWithRetry(url, options, attempts = 3) {
+  let lastError;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const response = await fetch(url, options);
+      if (response.ok || (response.status < 500 && response.status !== 429)) return response;
+      lastError = new Error(`HTTP ${response.status}`);
+    } catch (err) { lastError = err; }
+    if (i < attempts - 1) await new Promise(r => setTimeout(r, 500 * 2 ** i));
+  }
+  throw lastError;
+}
+
+// Comprueba una dependencia real ejecutándola con timeout (5 s).
+// Devuelve { ok, version|null, error|null }. Nunca inventa un estado positivo.
+async function checkDependency(command, args, timeoutMs = 5000) {
+  try {
+    const { stdout } = await Promise.race([
+      run(command, args),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), timeoutMs)),
+    ]);
+    const version = String(stdout || "").split("\n")[0].trim().slice(0, 120) || null;
+    return { ok: true, version, error: null };
+  } catch (err) {
+    return { ok: false, version: null, error: String(err?.message || err).slice(0, 300) };
+  }
 }
 
 async function probeVideo(file) {
@@ -146,6 +211,9 @@ function apiConfig() {
 async function transcribeAudio(audioPath, offsetSeconds = 0) {
   const { key, base } = apiConfig();
   const form = new FormData();
+  // Nota de memoria: transcribeLongAudio trocea el audio en partes de
+  // <=22 MB antes de llamar aquí, así que nunca se lee un video largo
+  // entero a memoria; cada trozo está acotado.
   const bytes = await fsp.readFile(audioPath);
   form.append("file", new Blob([bytes]), path.basename(audioPath));
   form.append("model", process.env.OPENAI_TRANSCRIPTION_MODEL || "whisper-1");
@@ -153,7 +221,7 @@ async function transcribeAudio(audioPath, offsetSeconds = 0) {
   form.append("timestamp_granularities[]", "word");
   form.append("timestamp_granularities[]", "segment");
 
-  const response = await fetch(`${base}/audio/transcriptions`, {
+  const response = await fetchWithRetry(`${base}/audio/transcriptions`, {
     method: "POST",
     headers: { Authorization: `Bearer ${key}` },
     body: form
@@ -204,6 +272,82 @@ async function transcribeLongAudio(job, audioPath, duration) {
   return all;
 }
 
+// --- Modo LOCAL (gratuito, sin OpenAI) ------------------------------------
+// Transcribe con faster-whisper en este servidor (scripts/transcribe_local.py).
+// Devuelve la misma forma {text, words, segments} que la API de OpenAI.
+async function transcribeLocalAudio(audioPath, offsetSeconds = 0) {
+  const outPath = path.join(UPLOAD_DIR, `${randomUUID()}-local-transcript.json`);
+  try {
+    await run(LOCAL_WHISPER_PYTHON, [
+      path.join(__dirname, "scripts", "transcribe_local.py"),
+      audioPath, "--model", LOCAL_WHISPER_MODEL, "--language", "es",
+      "--offset", String(offsetSeconds), "--output", outPath,
+    ]);
+    const data = JSON.parse(await fsp.readFile(outPath, "utf8"));
+    return {
+      text: data.text || "",
+      words: (data.words || []).map(w => ({ word: w.word, start: Number(w.start || 0), end: Number(w.end || w.start || 0) })),
+      segments: (data.segments || []).map(s => ({ text: s.text, start: Number(s.start || 0), end: Number(s.end || s.start || 0) })),
+    };
+  } catch (err) {
+    throw new Error(`Transcripción local falló (${LOCAL_WHISPER_MODEL}): ${err.message.slice(0, 500)} Revisa requirements-local.txt y el modelo de Whisper.`);
+  } finally {
+    await fsp.rm(outPath, { force: true }).catch(() => {});
+  }
+}
+
+async function transcribeLocalLongAudio(job, audioPath, duration) {
+  const stat = await fsp.stat(audioPath);
+  const maxBytes = 22 * 1024 * 1024;
+  if (stat.size <= maxBytes) return transcribeLocalAudio(audioPath, 0);
+  const tempDir = path.join(UPLOAD_DIR, `chunks-${job.id}`);
+  await fsp.mkdir(tempDir, { recursive: true });
+  const chunkSeconds = 480;
+  await run(FFMPEG, [
+    "-y", "-i", audioPath, "-f", "segment", "-segment_time", String(chunkSeconds),
+    "-c", "copy", path.join(tempDir, "part-%03d.mp3")
+  ]);
+  const names = (await fsp.readdir(tempDir)).filter(n => n.endsWith(".mp3")).sort();
+  const all = { text: "", words: [], segments: [] };
+  for (let i = 0; i < names.length; i++) {
+    if (job.cancelled) throw new Error("Procesamiento cancelado.");
+    updateJob(job, "transcribing", 18 + Math.round((i / names.length) * 25), `Transcribiendo localmente: parte ${i + 1} de ${names.length}`);
+    const result = await transcribeLocalAudio(path.join(tempDir, names[i]), i * chunkSeconds);
+    all.text += (all.text ? " " : "") + result.text;
+    all.words.push(...result.words);
+    all.segments.push(...result.segments);
+  }
+  await fsp.rm(tempDir, { recursive: true, force: true });
+  return all;
+}
+
+// Volumen medio real (dB) de un tramo de audio, medido con ffmpeg.
+// Devuelve null si no se puede medir (el análisis sigue con solo texto).
+async function getMeanVolume(audioPath, start, end) {
+  try {
+    const { stderr } = await run(FFMPEG, [
+      "-ss", String(start), "-t", String(Math.max(1, end - start)),
+      "-i", audioPath, "-vn", "-af", "volumedetect", "-f", "null", "-",
+    ]);
+    const m = String(stderr).match(/mean_volume:\s*(-?[\d.]+)\s*dB/);
+    return m ? Number(m[1]) : null;
+  } catch { return null; }
+}
+
+// Voz local con Piper (scripts/tts_local.py). Devuelve la ruta del WAV.
+// Si el modelo no existe, falla con mensaje claro (no usa OpenAI en silencio).
+async function synthesizeLocalVoice(text, jobId, clipId) {
+  const wavPath = path.join(OUTPUT_DIR, `${jobId}-${clipId}-voice-local.wav`);
+  await run(LOCAL_WHISPER_PYTHON, [
+    path.join(__dirname, "scripts", "tts_local.py"),
+    "--model", LOCAL_TTS_MODEL, "--text", String(text).slice(0, 4000), "--output", wavPath,
+  ]);
+  const mp3Path = path.join(OUTPUT_DIR, `${jobId}-${clipId}-voice.mp3`);
+  await run(FFMPEG, ["-y", "-i", wavPath, "-b:a", "128k", mp3Path]);
+  await fsp.rm(wavPath, { force: true }).catch(() => {});
+  return mp3Path;
+}
+
 function cleanJson(text) {
   const cleaned = text.trim().replace(/^```(?:json)?/i, "").replace(/```$/i, "").trim();
   return JSON.parse(cleaned);
@@ -236,19 +380,23 @@ async function extractVisualSamples(job) {
   }
 }
 
-async function analyzeTranscript(transcript, duration, visualSamples = []) {
+async function analyzeTranscript(transcript, duration, visualSamples = [], clipDuration = "auto") {
   const { key, base } = apiConfig();
   if (!transcript.text.trim()) throw new Error("No se detectó diálogo suficiente para analizar el video.");
+  const target = targetDurationSeconds(clipDuration);
+  const durationInstruction = target
+    ? `Cada clip debe durar ${target} segundos (±10 s de tolerancia, para poder anclar el inicio y el fin a límites de palabra sin cortar frases).`
+    : `Duración ideal 18-60 segundos por clip.`;
   const compact = transcript.segments.length
     ? transcript.segments.map(s => `[${s.start.toFixed(1)}-${s.end.toFixed(1)}] ${s.text}`).join("\n")
     : transcript.text;
-  const prompt = `Eres editor senior de videos cortos y estratega de redes. Analiza la transcripción completa y los fotogramas de referencia de un video de ${duration.toFixed(1)} segundos. Usa los fotogramas para reconocer escenas, cambios visuales, personas, acciones y reacciones visibles; combina esa información con el diálogo y el contexto. No atribuyas emociones que no sean visibles o audibles. Encuentra hasta 12 fragmentos que funcionen de forma independiente y tengan alto potencial de retención. No inventes hechos ni exageres el contenido. Prioriza frases sorprendentes, emoción, humor, revelaciones, argumentos fuertes, noticias relevantes, historias y momentos útiles. Cada clip debe preservar el contexto y no empezar ni terminar a mitad de una idea. Duración ideal 18-60 segundos, acepta 10-90 si el momento lo justifica. Los tiempos deben basarse en las marcas de tiempo proporcionadas. Devuelve SOLO JSON válido con esta forma: {"clips":[{"start":12.3,"end":48.1,"title":"...","description":"...","hook":"...","platform":"TikTok, Instagram Reels, Facebook Reels o YouTube Shorts","hashtags":["#..."],"score":87,"reason":"..."}]}. Score de 0 a 100 como evaluación editorial orientativa, nunca garantía de viralidad. No inventes clips si no hay momentos útiles. Evita solapamientos importantes. Máximo 12 clips.`;
+  const prompt = `Eres editor senior de videos cortos y estratega de redes. Analiza la transcripción completa y los fotogramas de referencia de un video de ${duration.toFixed(1)} segundos. Usa los fotogramas para reconocer escenas, cambios visuales, personas, acciones y reacciones visibles; combina esa información con el diálogo y el contexto. No atribuyas emociones que no sean visibles o audibles. Encuentra hasta 12 fragmentos que funcionen de forma independiente y tengan alto potencial de retención. No inventes hechos ni exageres el contenido. Prioriza discusiones, controversias, confesiones, revelaciones, frases polémicas, reacciones inesperadas, humor, momentos sentimentales y cambios de tono. REGLA ANTI-GRITOS: no selecciones un momento solo porque alguien grita o sube la voz; un grito sin contexto, sin frase memorable y sin desenlace NO es un clip viral. Analiza el contexto completo, la relevancia emocional y la capacidad de mantener la atención. Cada clip debe tener inicio atractivo, desarrollo comprensible y desenlace interesante, y no empezar ni terminar a mitad de una idea o frase. ${durationInstruction} Los tiempos deben basarse en las marcas de tiempo proporcionadas. Puntúa cada clip con el desglose EXACTO sobre 100: hook (gancho inicial, máximo 25), retention (potencial de retención, máximo 25), emotion (intensidad emocional, máximo 20), surprise (sorpresa o controversia, máximo 15), interaction (potencial de interacción/comentarios, máximo 10), clarity (claridad del contexto, máximo 5). score = hook+retention+emotion+surprise+interaction+clarity. En reason explica en 1-2 frases por qué se eligió, mencionando el factor más fuerte. Devuelve SOLO JSON válido con esta forma: {"clips":[{"start":12.3,"end":42.3,"title":"...","description":"...","hook":"...","platform":"TikTok, Instagram Reels, Facebook Reels o YouTube Shorts","hashtags":["#..."],"scoreBreakdown":{"hook":20,"retention":18,"emotion":15,"surprise":10,"interaction":7,"clarity":4},"score":74,"reason":"..."}]}. Score de 0 a 100 como evaluación editorial orientativa, nunca garantía de viralidad. No inventes clips si no hay momentos útiles. Evita solapamientos importantes. Máximo 12 clips.`;
   const userContent = [{ type: "text", text: `${prompt}\n\nTRANSCRIPCIÓN CON MARCAS DE TIEMPO:\n${compact.slice(0, 85000)}\n\nFOTOGRAMAS DE REFERENCIA: cada imagen incluye un tiempo aproximado del video. Considera el contexto visual, pero basa los límites temporales principalmente en las marcas de tiempo de la transcripción.` }];
   for (const sample of visualSamples.slice(0, 12)) {
     userContent.push({ type: "text", text: `Fotograma aproximado en ${sample.timestamp.toFixed(1)} segundos:` });
     userContent.push({ type: "image_url", image_url: { url: sample.dataUrl, detail: "low" } });
   }
-  const response = await fetch(`${base}/chat/completions`, {
+  const response = await fetchWithRetry(`${base}/chat/completions`, {
     method: "POST",
     headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -269,22 +417,48 @@ async function analyzeTranscript(transcript, duration, visualSamples = []) {
   const content = data.choices?.[0]?.message?.content;
   if (!content) throw new Error("El proveedor de IA no devolvió un análisis.");
   const parsed = cleanJson(content);
-  const clips = (parsed.clips || []).map(c => ({
-    id: randomUUID(),
-    start: Math.max(0, Number(c.start) || 0),
-    end: Math.min(duration, Number(c.end) || 0),
-    title: String(c.title || "Momento destacado").slice(0, 120),
-    description: String(c.description || "").slice(0, 500),
-    hook: String(c.hook || "").slice(0, 180),
-    platform: String(c.platform || "Instagram Reels"),
-    hashtags: Array.isArray(c.hashtags) ? c.hashtags.slice(0, 12).map(String) : [],
-    score: Math.max(0, Math.min(100, Number(c.score) || 0)),
-    reason: String(c.reason || "").slice(0, 350),
-    video: null,
-    rendered: false
-  })).filter(c => c.end > c.start && c.end - c.start >= 8 && c.end - c.start <= 100)
-    .sort((a, b) => b.score - a.score).slice(0, 12);
-  return clips;
+  // Normalización en código (no confiar solo en el prompt): desglose recortado
+  // a los pesos, score = suma del desglose, anclaje a límites de palabra para
+  // no cortar frases, filtro por duración, deduplicación y orden descendente.
+  let clips = (parsed.clips || []).map(c => {
+    const { breakdown, score } = normalizeScoreBreakdown(c.scoreBreakdown || {}, c.score);
+    const snapped = snapToWords(Math.max(0, Number(c.start) || 0), Math.min(duration, Number(c.end) || 0), transcript.words || []);
+    return {
+      id: randomUUID(),
+      start: snapped.start,
+      end: snapped.end,
+      title: String(c.title || "Momento destacado").slice(0, 120),
+      description: String(c.description || "").slice(0, 500),
+      hook: String(c.hook || "").slice(0, 180),
+      platform: String(c.platform || "Instagram Reels"),
+      hashtags: Array.isArray(c.hashtags) ? c.hashtags.slice(0, 12).map(String) : [],
+      scoreBreakdown: breakdown,
+      score,
+      reason: String(c.reason || "").slice(0, 350),
+      shoutOnly: isShoutOnlyClip(c),
+      video: null,
+      rendered: false
+    };
+  }).filter(c => c.end > c.start && c.end - c.start >= 8 && c.end - c.start <= 100);
+  clips = filterByDuration(clips, clipDuration);
+  clips = dedupeClips(clips);
+  return sortClips(clips).slice(0, 12);
+}
+
+// Análisis LOCAL: reglas sobre la transcripción real + volumen medido.
+// No llama a ninguna API. El ajuste por volumen solo se aplica a los
+// mejores candidatos (máximo 6 mediciones ffmpeg) para no alargar el trabajo.
+async function analyzeTranscriptLocalJob(job, transcript, duration, clipDuration, audioPath) {
+  const clips = analyzeTranscriptLocal(transcript, duration, clipDuration);
+  for (const clip of clips.slice(0, 6)) {
+    const db = await getMeanVolume(audioPath, clip.start, clip.end);
+    if (db === null) continue;
+    const hasContent = (transcript.words || []).filter(w => w.end > clip.start && w.start < clip.end).length >= 15;
+    const adjusted = adjustForLoudness(clip.scoreBreakdown, db, hasContent);
+    clip.scoreBreakdown = adjusted;
+    clip.score = Object.values(adjusted).reduce((a, b) => a + (typeof b === "number" ? b : 0), 0);
+  }
+  return sortClips(clips.map(c => ({ ...c, id: randomUUID() }))).slice(0, 12);
 }
 
 function assTime(seconds) {
@@ -362,21 +536,29 @@ async function renderClip(job, clip, options = {}) {
   let finalPath = outputPath;
 
   if (options.voiceoverText?.trim()) {
-    const { key, base } = apiConfig();
-    const ttsResponse = await fetch(`${base}/audio/speech`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model: process.env.OPENAI_TTS_MODEL || "tts-1",
-        voice: options.voice || process.env.OPENAI_TTS_VOICE || "alloy",
-        input: String(options.voiceoverText).slice(0, 4000),
-        response_format: "mp3",
-        speed: Math.max(0.75, Math.min(1.25, Number(options.voiceSpeed) || 1))
-      })
-    });
-    if (!ttsResponse.ok) throw new Error(`Error TTS (${ttsResponse.status}): ${(await ttsResponse.text()).slice(0, 600)}`);
-    const voicePath = path.join(OUTPUT_DIR, `${job.id}-${clip.id}-voice.mp3`);
-    await fsp.writeFile(voicePath, Buffer.from(await ttsResponse.arrayBuffer()));
+    const mode = job.aiMode || resolveAiMode();
+    let voicePath;
+    if (mode === "local") {
+      // Voz local gratuita con Piper (sin OpenAI). Si el modelo no está,
+      // falla con mensaje claro en vez de usar la API de pago en silencio.
+      voicePath = await synthesizeLocalVoice(options.voiceoverText, job.id, clip.id);
+    } else {
+      const { key, base } = apiConfig();
+      const ttsResponse = await fetchWithRetry(`${base}/audio/speech`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: process.env.OPENAI_TTS_MODEL || "tts-1",
+          voice: options.voice || process.env.OPENAI_TTS_VOICE || "alloy",
+          input: String(options.voiceoverText).slice(0, 4000),
+          response_format: "mp3",
+          speed: Math.max(0.75, Math.min(1.25, Number(options.voiceSpeed) || 1))
+        })
+      });
+      if (!ttsResponse.ok) throw new Error(`Error TTS (${ttsResponse.status}): ${(await ttsResponse.text()).slice(0, 600)}`);
+      voicePath = path.join(OUTPUT_DIR, `${job.id}-${clip.id}-voice.mp3`);
+      await fsp.writeFile(voicePath, Buffer.from(await ttsResponse.arrayBuffer()));
+    }
     const mixedPath = path.join(OUTPUT_DIR, `${job.id}-${clip.id}-voiceover.mp4`);
     const audioMode = options.audioMode || "mix";
     const filter = audioMode === "replace"
@@ -408,32 +590,43 @@ async function processJob(job) {
     updateJob(job, "extracting", 12, "Preparando audio para transcripción...");
     const audioPath = path.join(UPLOAD_DIR, `${job.id}-audio.mp3`);
     await run(FFMPEG, ["-y", "-i", job.sourcePath, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", audioPath], { jobId: job.id });
-    updateJob(job, "transcribing", 18, "Transcribiendo el contenido...");
-    job.transcript = await transcribeLongAudio(job, audioPath, job.metadata.duration);
-    await fsp.rm(audioPath, { force: true });
+    // Modo del trabajo: "openai" (de pago) o "local" (gratuito, en servidor).
+    // En "auto" se usa OpenAI solo si hay clave; si no, local. Nunca se
+    // presenta un resultado local como si fuera de OpenAI.
+    job.aiMode = resolveAiMode();
+    const localMode = job.aiMode === "local";
+    updateJob(job, "transcribing", 18, localMode ? "Transcribiendo localmente con Whisper (gratis)..." : "Transcribiendo el contenido...");
+    job.transcript = localMode
+      ? await transcribeLocalLongAudio(job, audioPath, job.metadata.duration)
+      : await transcribeLongAudio(job, audioPath, job.metadata.duration);
     if (job.cancelled) throw new Error("Procesamiento cancelado.");
 
-    updateJob(job, "analyzing", 45, "Analizando escenas y contexto visual...");
-    try {
-      job.visualSamples = await extractVisualSamples(job);
-    } catch (visualError) {
-      console.warn("No se pudieron extraer fotogramas; se continúa con el análisis de audio:", visualError.message);
+    updateJob(job, "analyzing", 45, localMode ? "Analizando momentos por reglas + audio (modo local)..." : "Analizando escenas y contexto visual...");
+    if (localMode) {
       job.visualSamples = [];
+      job.clips = await analyzeTranscriptLocalJob(job, job.transcript, job.metadata.duration, job.clipDuration || "auto", audioPath);
+    } else {
+      try {
+        job.visualSamples = await extractVisualSamples(job);
+      } catch (visualError) {
+        console.warn("No se pudieron extraer fotogramas; se continúa con el análisis de audio:", visualError.message);
+        job.visualSamples = [];
+      }
+      updateJob(job, "analyzing", 50, "La IA está cruzando diálogo, contexto y escenas...");
+      try {
+        job.clips = await analyzeTranscript(job.transcript, job.metadata.duration, job.visualSamples, job.clipDuration || "auto");
+      } finally {
+        job.visualSamples = []; // No conservar fotogramas base64 en memoria.
+      }
     }
-    updateJob(job, "analyzing", 50, "La IA está cruzando diálogo, contexto y escenas...");
-    try {
-      job.clips = await analyzeTranscript(job.transcript, job.metadata.duration, job.visualSamples);
-    } finally {
-      job.visualSamples = []; // No conservar fotogramas base64 en memoria.
-    }
+    await fsp.rm(audioPath, { force: true }).catch(() => {});
     if (!job.clips.length) throw new Error("La IA no encontró fragmentos adecuados. Prueba con otro video o revisa la calidad del audio.");
 
-    for (let i = 0; i < job.clips.length; i++) {
-      if (job.cancelled) throw new Error("Procesamiento cancelado.");
-      await renderClip(job, job.clips[i]);
-      updateJob(job, "rendering", 55 + Math.round(((i + 1) / job.clips.length) * 43), `Clip ${i + 1} de ${job.clips.length} listo`);
-    }
-    updateJob(job, "completed", 100, `${job.clips.length} clips listos para revisar y descargar.`);
+    // Render bajo demanda: antes se renderizaban los 12 clips antes de
+    // completar el trabajo (muchos minutos en videos largos). Ahora el trabajo
+    // termina aquí y cada clip se renderiza solo cuando el usuario lo pide
+    // (vista previa / editar / descargar) con POST /clips/:clipId/render.
+    updateJob(job, "completed", 100, `${job.clips.length} momentos detectados (${job.aiMode === "local" ? "modo local gratuito" : "modo OpenAI"}). Renderiza cada clip cuando lo revises.`);
   } catch (error) {
     if (job.cancelled) updateJob(job, "cancelled", job.progress, "Procesamiento cancelado por el usuario.");
     else {
@@ -449,17 +642,78 @@ function publicJob(job) {
   return {
     id: job.id, status: job.status, progress: job.progress, message: job.message,
     error: job.error || null, metadata: job.metadata || null,
+    clipDuration: job.clipDuration || "auto", aiMode: job.aiMode || resolveAiMode(),
     sourceName: job.sourceName, clips: job.clips || [],
     createdAt: job.createdAt, updatedAt: job.updatedAt
   };
 }
 
+async function checkLocalWhisper() {
+  try {
+    const { stdout } = await Promise.race([
+      run(LOCAL_WHISPER_PYTHON, ["-c", "import faster_whisper; print('faster-whisper ok')"]),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 15000)),
+    ]);
+    return { ok: true, version: String(stdout || "").trim().slice(0, 120) || "faster-whisper", error: null };
+  } catch (err) {
+    return { ok: false, version: null, error: String(err?.message || err).slice(0, 300) };
+  }
+}
+
+async function checkLocalTts() {
+  try {
+    const modelOk = fs.existsSync(LOCAL_TTS_MODEL);
+    if (!modelOk) return { ok: false, version: null, error: `Modelo de voz local no encontrado: ${LOCAL_TTS_MODEL}` };
+    const { stdout } = await Promise.race([
+      run(LOCAL_WHISPER_PYTHON, ["-c", "import piper_tts; print('piper-tts ok')"]),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 15000)),
+    ]);
+    return { ok: true, version: String(stdout || "").trim().slice(0, 120) || "piper-tts", error: null };
+  } catch (err) {
+    return { ok: false, version: null, error: String(err?.message || err).slice(0, 300) };
+  }
+}
+
 app.get("/api/health", async (_req, res) => {
-  res.json({
-    ok: true,
+  // Health REAL: ejecuta cada dependencia con timeout y devuelve su versión
+  // o el error exacto. Antes devolvía true fijo sin comprobar nada.
+  const [ffmpeg, ffprobe, ytdlp, localWhisper, localTts] = await Promise.all([
+    checkDependency(FFMPEG, ["-version"]),
+    checkDependency(FFPROBE, ["-version"]),
+    checkDependency(YTDLP, ["--version"]),
+    checkLocalWhisper(),
+    checkLocalTts(),
+  ]);
+  let disk = { ok: null, freeBytes: null, error: null };
+  try {
+    const stat = await fsp.statfs(UPLOAD_DIR);
+    disk = { ok: true, freeBytes: Number(stat.bfree) * Number(stat.bsize), error: null };
+  } catch (err) { disk = { ok: false, freeBytes: null, error: String(err?.message || err).slice(0, 200) }; }
+  const ok = ffmpeg.ok && ffprobe.ok;
+  res.status(ok ? 200 : 503).json({
+    ok,
     aiConfigured: Boolean(process.env.OPENAI_API_KEY),
-    ffmpegConfigured: true,
-    youtubeImporterConfigured: true,
+    // Modo activo: "openai" (de pago) o "local" (gratuito, en servidor).
+    aiMode: resolveAiMode(),
+    localMode: resolveAiMode() === "local",
+    localWhisperConfigured: localWhisper.ok,
+    localWhisperVersion: localWhisper.version,
+    localWhisperError: localWhisper.error,
+    localWhisperModel: LOCAL_WHISPER_MODEL,
+    localTtsConfigured: localTts.ok,
+    localTtsVersion: localTts.version,
+    localTtsError: localTts.error,
+    ffmpegConfigured: ffmpeg.ok,
+    ffmpegVersion: ffmpeg.version,
+    ffmpegError: ffmpeg.error,
+    ffprobeConfigured: ffprobe.ok,
+    ffprobeVersion: ffprobe.version,
+    ffprobeError: ffprobe.error,
+    youtubeImporterConfigured: ytdlp.ok,
+    ytDlpVersion: ytdlp.version,
+    ytDlpError: ytdlp.error,
+    diskFreeBytes: disk.freeBytes,
+    diskError: disk.error,
     authenticationEnabled: Boolean(APP_USERNAME)
   });
 });
@@ -469,11 +723,13 @@ app.post("/api/jobs/upload", limitActiveJobs, upload.single("video"), async (req
   const job = {
     id: randomUUID(), sourcePath: req.file.path, sourceName: req.file.originalname,
     status: "queued", progress: 1, message: "Video recibido. Preparando análisis...",
+    clipDuration: normalizeClipDuration(req.body?.clipDuration),
+    aiMode: resolveAiMode(),
     clips: [], createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), cancelled: false
   };
   jobs.set(job.id, job);
   processJob(job);
-  res.status(202).json({ jobId: job.id });
+  res.status(202).json({ jobId: job.id, clipDuration: job.clipDuration });
 });
 
 app.post("/api/jobs/youtube", limitActiveJobs, async (req, res) => {
@@ -488,14 +744,29 @@ app.post("/api/jobs/youtube", limitActiveJobs, async (req, res) => {
   const job = {
     id: randomUUID(), sourcePath: path.join(UPLOAD_DIR, `${randomUUID()}.mp4`),
     sourceName: "Video de YouTube", status: "downloading", progress: 3,
-    message: "Importando video autorizado desde YouTube...", clips: [],
+    message: "Importando video autorizado desde YouTube...",
+    clipDuration: normalizeClipDuration(req.body?.clipDuration),
+    aiMode: resolveAiMode(),
+    clips: [],
     createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), cancelled: false
   };
   jobs.set(job.id, job);
-  res.status(202).json({ jobId: job.id });
+  res.status(202).json({ jobId: job.id, clipDuration: job.clipDuration });
   (async () => {
     try {
-      await run(YTDLP, ["--no-playlist", "--no-warnings", "-f", "bv*[height<=1080]+ba/b[height<=1080]/b", "--merge-output-format", "mp4", "-o", job.sourcePath, url], { jobId: job.id });
+      // --match-filter rechaza ANTES de descargar si el video supera la
+      // duración máxima (antes se descargaba entero y se rechazaba después).
+      // Reintento 1 vez: un fallo transitorio de red no debe tumbar el trabajo.
+      const ytArgs = ["--no-playlist", "--no-warnings",
+        "--match-filter", `duration <= ${YT_MAX_DURATION_MINUTES * 60}`,
+        "-f", "bv*[height<=1080]+ba/b[height<=1080]/b", "--merge-output-format", "mp4",
+        "-o", job.sourcePath, url];
+      let lastError;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try { await run(YTDLP, ytArgs, { jobId: job.id }); lastError = null; break; }
+        catch (err) { lastError = err; if (!job.cancelled && attempt === 0) await new Promise(r => setTimeout(r, 2000)); }
+      }
+      if (lastError) throw lastError;
       if (job.cancelled) throw new Error("Procesamiento cancelado.");
       await processJob(job);
     } catch (error) {
@@ -541,15 +812,22 @@ app.post("/api/jobs/:jobId/export", async (req, res) => {
   if (!job) return res.status(404).json({ error: "Trabajo no encontrado." });
   const ids = Array.isArray(req.body?.clipIds) ? req.body.clipIds : [];
   const clips = job.clips.filter(c => c.rendered && c.fileName && (!ids.length || ids.includes(c.id)));
-  if (!clips.length) return res.status(400).json({ error: "No hay clips renderizados para exportar." });
+  if (!clips.length) return res.status(400).json({ error: "No hay clips renderizados para exportar. Renderiza primero los clips que quieras descargar." });
+  // Validar ANTES de enviar el ZIP (antes los MP4 que faltaban se saltaban
+  // en silencio y el usuario recibía un ZIP incompleto sin aviso).
+  const existing = clips.filter(c => fs.existsSync(path.join(OUTPUT_DIR, c.fileName)));
+  const skipped = clips.length - existing.length;
+  if (!existing.length) return res.status(400).json({ error: "Los archivos de los clips ya no existen en el servidor. Vuelve a renderizarlos." });
   res.setHeader("Content-Type", "application/zip");
   res.setHeader("Content-Disposition", `attachment; filename="viral-clips-${job.id.slice(0, 8)}.zip"`);
+  res.setHeader("X-Exported-Count", String(existing.length));
+  res.setHeader("X-Skipped-Count", String(skipped));
   const archive = archiver("zip", { zlib: { level: 5 } });
   archive.on("error", err => res.destroy(err));
   archive.pipe(res);
-  for (const clip of clips) {
+  for (const clip of existing) {
     const file = path.join(OUTPUT_DIR, clip.fileName);
-    if (fs.existsSync(file)) archive.file(file, { name: `${clip.title.replace(/[^a-z0-9-_ ]/gi, "").trim().slice(0, 55) || "clip"}.mp4` });
+    archive.file(file, { name: `${clip.title.replace(/[^a-z0-9-_ ]/gi, "").trim().slice(0, 55) || "clip"}.mp4` });
   }
   await archive.finalize();
 });

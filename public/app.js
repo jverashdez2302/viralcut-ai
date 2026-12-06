@@ -68,7 +68,7 @@ async function startProcessing() {
     if (activeTab() === "upload") {
       data = await new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
-        const form = new FormData(); form.append("video", selectedFile);
+        const form = new FormData(); form.append("video", selectedFile); form.append("clipDuration", document.querySelector("#clipDuration")?.value || "auto");
         xhr.open("POST", "/api/jobs/upload");
         xhr.upload.onprogress = event => {
           if (event.lengthComputable) {
@@ -92,7 +92,7 @@ async function startProcessing() {
     } else {
       response = await fetch("/api/jobs/youtube", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: $("#youtubeUrl").value.trim(), authorized: $("#authorized").checked })
+        body: JSON.stringify({ url: $("#youtubeUrl").value.trim(), authorized: $("#authorized").checked, clipDuration: document.querySelector("#clipDuration")?.value || "auto" })
       });
       data = await response.json();
       if (!response.ok) throw new Error(data.error || "No se pudo iniciar el proceso.");
@@ -152,7 +152,8 @@ $("#cancelBtn").addEventListener("click", async () => {
 
 function renderClips() {
   $("#clipCount").textContent = `${currentClips.length} clips generados`;
-  $("#resultsSummary").textContent = `${currentJob?.sourceName || "Tu video"} · ${currentClips.length} momentos detectados y renderizados en formato vertical.`;
+  const modeLabel = currentJob?.aiMode === "local" ? "Modo local gratuito (Whisper local + reglas, sin coste de OpenAI)" : "Modo OpenAI (de pago)";
+  $("#resultsSummary").textContent = `${currentJob?.sourceName || "Tu video"} · ${currentClips.length} momentos detectados · ${modeLabel}.`;
   $("#clipsGrid").innerHTML = currentClips.map((clip, i) => `
     <article class="clip-card">
       <div class="clip-thumb">
@@ -164,14 +165,29 @@ function renderClips() {
       <div class="clip-info">
         <h3 title="${esc(clip.title)}">${esc(clip.title)}</h3>
         <p>${esc(clip.description || clip.hook || "Momento seleccionado por análisis de IA.")}</p>
-        <div class="clip-meta"><span>${fmtTime(clip.start)} – ${fmtTime(clip.end)}</span><span>${clip.rendered ? "✓ Renderizado" : "Pendiente"}</span></div>
+        ${clip.reason ? `<p class="clip-reason"><strong>Por qué:</strong> ${esc(clip.reason)}</p>` : ""}
+        ${clip.scoreBreakdown ? `<p class="clip-breakdown">Gancho ${clip.scoreBreakdown.hook ?? 0}/25 · Retención ${clip.scoreBreakdown.retention ?? 0}/25 · Emocional ${clip.scoreBreakdown.emotion ?? 0}/20 · Sorpresa ${clip.scoreBreakdown.surprise ?? 0}/15 · Interacción ${clip.scoreBreakdown.interaction ?? 0}/10 · Claridad ${clip.scoreBreakdown.clarity ?? 0}/5</p>` : ""}
+        <div class="clip-meta"><span>${fmtTime(clip.start)} – ${fmtTime(clip.end)}</span><span>${clip.rendered ? "✓ Renderizado" : "Sin renderizar"}</span></div>
         <div class="clip-actions">
-          <button class="edit-btn" data-edit="${clip.id}">✎ Editar</button>
-          <a href="${esc(clip.video || "#")}" ${clip.video ? `download="${esc(clip.fileName || "clip.mp4")}"` : ""} ${clip.video ? "" : "aria-disabled=true"}>↓ Descargar</a>
+          ${clip.rendered
+            ? `<button class="edit-btn" data-edit="${clip.id}">✎ Editar</button>
+               <a href="${esc(clip.video || "#")}" download="${esc(clip.fileName || "clip.mp4")}">↓ Descargar</a>`
+            : `<button class="edit-btn" data-render="${clip.id}">▶ Renderizar clip</button>`}
         </div>
       </div>
     </article>`).join("");
   $$("[data-edit]").forEach(b => b.addEventListener("click", () => openEditor(b.dataset.edit)));
+  $$("[data-render]").forEach(b => b.addEventListener("click", async () => {
+    b.disabled = true; b.textContent = "Renderizando...";
+    try {
+      const response = await fetch(`/api/jobs/${currentJobId}/clips/${b.dataset.render}/render`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "No se pudo renderizar.");
+      const index = currentClips.findIndex(c => c.id === b.dataset.render);
+      currentClips[index] = data.clip;
+      renderClips(); toast("Clip renderizado.");
+    } catch (err) { toast(err.message); b.disabled = false; b.textContent = "▶ Renderizar clip"; }
+  }));
   $$("[data-preview]").forEach(b => b.addEventListener("click", () => openEditor(b.dataset.preview, true)));
 }
 $("#downloadAll").addEventListener("click", async () => {
@@ -234,12 +250,18 @@ $("#themeToggle").addEventListener("click", () => document.body.classList.toggle
 
 fetch("/api/health").then(r => r.json()).then(h => {
   const status = $(".status-pill");
-  if (status) status.lastChild.textContent = h.aiConfigured ? " Sistema configurado" : " Configuración pendiente";
-  if (!h.aiConfigured) {
-    const note = document.createElement("div");
-    note.className = "field-note";
-    note.style.margin = "12px 0 0";
+  if (status) status.lastChild.textContent = h.aiMode === "local" ? " Modo local gratuito" : " Sistema configurado";
+  const note = document.createElement("div");
+  note.className = "field-note";
+  note.style.margin = "12px 0 0";
+  if (h.aiMode === "local") {
+    note.textContent = h.localWhisperConfigured
+      ? "Modo local gratuito activo: transcripción con Whisper local en tu servidor y detección por reglas sobre la transcripción real. Sin coste de OpenAI. Para el análisis con GPT y la voz de OpenAI, agrega OPENAI_API_KEY al .env."
+      : "Modo local seleccionado, pero Whisper local no está disponible en este servidor (" + (h.localWhisperError || "sin faster-whisper") + "). Instala las dependencias con: pip install -r requirements-local.txt";
+  } else if (!h.aiConfigured) {
     note.textContent = "Configuración pendiente: el administrador debe agregar OPENAI_API_KEY al archivo .env para habilitar transcripción y análisis reales.";
-    $("#uploadPanel").append(note);
+  } else {
+    note.textContent = "Modo OpenAI activo (de pago por uso). Sin clave, el sistema usaría el modo local gratuito.";
   }
+  $("#uploadPanel").append(note);
 }).catch(() => {});

@@ -6,3 +6,7 @@ body.light{--bg:#f1f3f8;--panel:#fff;--panel2:#f8f9fc;--line:#dce1eb;--text:#1a2
 @media(max-width:390px){.clips-grid{grid-template-columns:1fr}.clip-thumb{aspect-ratio:16/10}.hero h1{font-size:31px}.time-grid{grid-template-columns:1fr}}
 
 .source-preview{display:block;width:min(100%,360px);max-height:230px;object-fit:contain;border:1px solid #343d50;border-radius:8px;background:#05070c;margin:12px auto 2px}
+
+/* Desglose de puntuación viral y motivo de selección (dev/viralcut-ai-fixes) */
+.clip-reason { font-size: 13px; color: #c9cede; margin: 6px 0 0; }
+.clip-breakdown { font-size: 12px; color: #9aa3b8; margin: 4px 0 0; line-height: 1.5; }

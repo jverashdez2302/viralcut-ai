@@ -1,0 +1,9 @@
+# Dependencias del MODO LOCAL gratuito de ViralCut AI (sin OpenAI).
+# Instalar en un entorno virtual: python3 -m venv .venv && .venv/bin/pip install -r requirements-local.txt
+# faster-whisper: transcripción local (modelo tiny ~75 MB, se descarga la primera vez).
+# av se fija en 12.3.0 porque faster-whisper 1.2.1 es incompatible con PyAV 14+
+# (falla con "open() got an unexpected keyword argument 'metadata_errors'").
+# piper-tts: voz local en español (modelo es_ES-davefx-medium, ~61 MB).
+faster-whisper==1.2.1
+av==12.3.0
+piper-tts==1.9.0
